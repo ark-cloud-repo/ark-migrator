@@ -1,0 +1,85 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ark-migrator
+  namespace: ark-system
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ark-migrator-data
+  namespace: ark-system
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ark-migrator
+  namespace: ark-system
+spec:
+  selector:
+    app: ark-migrator
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ark-migrator
+  namespace: ark-system
+  labels:
+    app: ark-migrator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ark-migrator
+  template:
+    metadata:
+      labels:
+        app: ark-migrator
+    spec:
+      serviceAccountName: ark-migrator
+      containers:
+        - name: ark-migrator
+          image: ghcr.io/ark-cloud-os/ark-migrator:latest
+          args:
+            - serve
+            - --listen
+            - 0.0.0.0:8090
+            - --checkpoint-dir
+            - /var/lib/ark-migrator/checkpoints
+          ports:
+            - containerPort: 8090
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8090
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8090
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/ark-migrator/checkpoints
+              subPath: checkpoints
+            - name: data
+              mountPath: /var/lib/ark-migrator/scratch
+              subPath: scratch
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: ark-migrator-data
