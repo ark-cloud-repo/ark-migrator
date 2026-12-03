@@ -50,7 +50,7 @@ spec:
       serviceAccountName: ark-migrator
       containers:
         - name: ark-migrator
-          image: ghcr.io/ark-cloud-os/ark-migrator:latest
+          image: ghcr.io/ark-cloud-repo/ark-migrator:latest
           args:
             - serve
             - --listen
