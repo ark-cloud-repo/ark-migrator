@@ -22,6 +22,7 @@ impl DiskExtent {
 #[serde(rename_all = "snake_case")]
 pub enum SourceProvider {
     Vmware,
+    #[serde(rename = "openstack", alias = "open_stack")]
     OpenStack,
     Proxmox,
     Nbd,
@@ -31,10 +32,15 @@ pub enum SourceProvider {
 pub struct DiskMigrationSpec {
     pub disk_id: String,
     pub source_uri: String,
+    #[serde(default)]
     pub target_uri: String,
+    #[serde(default)]
     pub size_bytes: u64,
+    #[serde(default)]
     pub expected_sha256: Option<String>,
+    #[serde(default)]
     pub transferred_bytes: u64,
+    #[serde(default)]
     pub extents: Vec<DiskExtent>,
     #[serde(default)]
     pub scanned_bytes: u64,

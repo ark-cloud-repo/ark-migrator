@@ -207,7 +207,7 @@ pub async fn resolve_and_pin_url(
     allow_http_for_tests: bool,
 ) -> Result<(Url, Vec<SocketAddr>), ProviderError> {
     let parsed = Url::parse(raw_url.trim())
-        .map_err(|_| ProviderError::SsrfBlocked(format!("invalid endpoint url {raw_url}")))?;
+        .map_err(|_| ProviderError::SsrfBlocked("invalid endpoint url".to_string()))?;
     match parsed.scheme() {
         "https" => {}
         "http" if allow_http_for_tests => {}
@@ -220,6 +220,11 @@ pub async fn resolve_and_pin_url(
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ProviderError::SsrfBlocked(
             "embedded credentials in endpoint url are forbidden".to_string(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ProviderError::SsrfBlocked(
+            "query and fragment components in endpoint url are forbidden".to_string(),
         ));
     }
     let port = parsed

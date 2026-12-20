@@ -48,6 +48,12 @@ impl TcpNbdBlockSource {
         config: &NbdEndpointConfig,
         pinned_addrs: &[SocketAddr],
     ) -> Result<Self, StreamError> {
+        if config.tls_enabled {
+            return Err(StreamError::Protocol(
+                "nbds:// (NBD STARTTLS) is not yet supported; refusing plaintext fallback"
+                    .to_string(),
+            ));
+        }
         let NbdTransport::Tcp { .. } = &config.transport else {
             return Err(StreamError::InvalidUri(
                 "TcpNbdBlockSource requires tcp transport".to_string(),

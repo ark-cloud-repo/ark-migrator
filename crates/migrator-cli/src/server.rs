@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,8 +16,9 @@ use migrator_core::{
     SourceProvider,
 };
 use nbd_streamer::{
-    upload_file_to_cdi, CdiUploadConfig, ChunkedStreamer, FileBlockBackend, LiveStreamProgress,
-    NbdEndpointConfig, NbdTransport, StreamConfig, TcpNbdBlockSource,
+    upload_file_to_cdi, verify_target_sha256, CdiUploadConfig, ChunkedStreamer, FileBlockBackend,
+    LiveStreamProgress, NbdEndpointConfig, NbdTransport, StreamConfig, TcpNbdBlockSource,
+    DEFAULT_CHUNK_SIZE,
 };
 use providers::proxmox_client::{
     DiscoveredProxmoxVm, ProxmoxApiClient, ProxmoxEndpoint, SecretToken,
@@ -27,10 +28,11 @@ use url::Url;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use virt_v2v_injector::{execute_plan, GuestOsFamily, VirtV2VPlan};
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+static SYNC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -64,12 +66,15 @@ pub fn default_cdi_upload_allowed_hosts() -> Vec<String> {
 
 pub fn validate_cdi_upload_url(raw_url: &str, allowed_hosts: &[String]) -> Result<Url, String> {
     let parsed = Url::parse(raw_url.trim())
-        .map_err(|_| format!("invalid cdi upload url {raw_url}"))?;
+        .map_err(|_| "invalid cdi upload url".to_string())?;
     if parsed.scheme() != "https" {
         return Err("cdi upload url must use https scheme".to_string());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("embedded credentials in cdi upload url are forbidden".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("query and fragment components in cdi upload url are forbidden".to_string());
     }
     let host = parsed
         .host_str()
@@ -85,6 +90,177 @@ pub fn validate_cdi_upload_url(raw_url: &str, allowed_hosts: &[String]) -> Resul
         return Err("cdi upload url path must start with /v1beta1/upload".to_string());
     }
     Ok(parsed)
+}
+
+pub fn sanitize_endpoint_url(raw: &str) -> Result<String, String> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| "invalid endpoint url".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("endpoint url must use https scheme".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("embedded credentials in endpoint url are forbidden".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("query and fragment components in endpoint url are forbidden".to_string());
+    }
+    if parsed.host_str().map(str::trim).unwrap_or("").is_empty() {
+        return Err("endpoint url missing host".to_string());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn validate_disk_source_uri(raw: &str, allow_local_file_sources: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("disk source_uri is required".to_string());
+    }
+    if trimmed.starts_with("nbds://") || trimmed.starts_with("nbds+unix://") {
+        return Err(
+            "nbds:// (NBD STARTTLS) is not yet supported; refusing plaintext fallback".to_string(),
+        );
+    }
+    if trimmed.starts_with("nbd://") {
+        let cfg = NbdEndpointConfig::from_uri(trimmed).map_err(|e| e.to_string())?;
+        if cfg.tls_enabled {
+            return Err(
+                "nbds:// (NBD STARTTLS) is not yet supported; refusing plaintext fallback"
+                    .to_string(),
+            );
+        }
+        if !matches!(cfg.transport, NbdTransport::Tcp { .. }) {
+            return Err("source_uri must use TCP nbd:// transport".to_string());
+        }
+        return Ok(trimmed.to_string());
+    }
+    if allow_local_file_sources
+        && !trimmed.contains("://")
+        && !trimmed.contains('?')
+        && !trimmed.contains('#')
+        && !trimmed.contains('@')
+        && std::path::Path::new(trimmed).is_file()
+    {
+        return Ok(trimmed.to_string());
+    }
+    Err("source_uri must be a valid nbd:// URI".to_string())
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_proxmox_endpoint(
+    req_endpoint_url: Option<&str>,
+    req_node_name: Option<&str>,
+    req_token_id: Option<&str>,
+    req_token_secret: Option<&str>,
+    req_ca_pem: Option<&str>,
+    req_tls_fp: Option<&str>,
+    allow_private_lan: bool,
+) -> Result<ProxmoxEndpoint, (StatusCode, String)> {
+    let tid_opt = non_empty_trimmed(req_token_id);
+    let tsec_opt = non_empty_trimmed(req_token_secret);
+    let ep_opt = non_empty_trimmed(req_endpoint_url);
+    let ca_opt = non_empty_trimmed(req_ca_pem);
+    let fp_opt = non_empty_trimmed(req_tls_fp);
+    let node_opt = non_empty_trimmed(req_node_name);
+
+    match (tid_opt, tsec_opt) {
+        (Some(token_id), Some(token_secret)) => {
+            let raw_ep = ep_opt.ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "endpoint_url is required for proxmox requests".to_string(),
+                )
+            })?;
+            let endpoint_url = sanitize_endpoint_url(&raw_ep)
+                .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+            Ok(ProxmoxEndpoint {
+                endpoint_url,
+                node_name: node_opt,
+                token_id,
+                token_secret: SecretToken::new(token_secret),
+                ca_pem: ca_opt,
+                tls_fingerprint_sha256: fp_opt,
+                allow_private_lan,
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => Err((
+            StatusCode::BAD_REQUEST,
+            "both proxmox token_id and token_secret are required".to_string(),
+        )),
+        (None, None) => {
+            let token_id = env_non_empty("PVE_API_TOKEN_ID").ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "proxmox token_id and token_secret are required".to_string(),
+                )
+            })?;
+            let token_secret = env_non_empty("PVE_API_TOKEN_SECRET").ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "proxmox token_id and token_secret are required".to_string(),
+                )
+            })?;
+            let raw_env_ep = env_non_empty("PVE_ENDPOINT_URL").ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "stored proxmox credentials require PVE_ENDPOINT_URL".to_string(),
+                )
+            })?;
+            let pinned_ep = sanitize_endpoint_url(&raw_env_ep)
+                .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+            let pinned_ca = env_non_empty("PVE_CA_PEM");
+            let pinned_fp = env_non_empty("PVE_TLS_FINGERPRINT_SHA256");
+
+            if let Some(caller_ep) = ep_opt {
+                let norm_caller = sanitize_endpoint_url(&caller_ep)
+                    .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+                if norm_caller != pinned_ep {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "stored proxmox credentials cannot be combined with caller-supplied endpoint or TLS trust overrides".to_string(),
+                    ));
+                }
+            }
+            if let Some(caller_ca) = ca_opt {
+                if pinned_ca.as_deref() != Some(caller_ca.as_str()) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "stored proxmox credentials cannot be combined with caller-supplied endpoint or TLS trust overrides".to_string(),
+                    ));
+                }
+            }
+            if let Some(caller_fp) = fp_opt {
+                if !pinned_fp
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&caller_fp))
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "stored proxmox credentials cannot be combined with caller-supplied endpoint or TLS trust overrides".to_string(),
+                    ));
+                }
+            }
+            Ok(ProxmoxEndpoint {
+                endpoint_url: pinned_ep,
+                node_name: node_opt,
+                token_id,
+                token_secret: SecretToken::new(token_secret),
+                ca_pem: pinned_ca,
+                tls_fingerprint_sha256: pinned_fp,
+                allow_private_lan,
+            })
+        }
+    }
 }
 
 fn validate_safe_job_id(id: &str) -> Result<(), String> {
@@ -104,10 +280,37 @@ pub struct AppState {
     pub store: Arc<RwLock<CheckpointStore>>,
     pub config: Arc<ServerConfig>,
     pub live_progress: Arc<RwLock<HashMap<String, Vec<Arc<LiveStreamProgress>>>>>,
+    pub job_locks: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
+    pub cancelled_jobs: Arc<RwLock<HashSet<String>>>,
+}
+
+impl AppState {
+    async fn job_mutex(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.job_locks.write().await;
+        Arc::clone(map.entry(id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+
+    async fn try_lock_job(&self, id: &str) -> Result<OwnedMutexGuard<()>, Response> {
+        let mu = self.job_mutex(id).await;
+        mu.try_lock_owned().map_err(|_| {
+            json_error(
+                StatusCode::CONFLICT,
+                "migration job operation already in progress",
+            )
+        })
+    }
+
+    async fn lock_job(&self, id: &str) -> OwnedMutexGuard<()> {
+        let mu = self.job_mutex(id).await;
+        mu.lock_owned().await
+    }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct DiscoverRequest {
+    #[serde(default)]
+    pub provider: Option<SourceProvider>,
+    #[serde(default)]
     pub endpoint_url: String,
     pub node_name: Option<String>,
     pub token_id: Option<String>,
@@ -118,9 +321,93 @@ pub struct DiscoverRequest {
     pub allow_private_lan: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiDiscoveredDisk {
+    pub disk_id: String,
+    pub storage: String,
+    pub volume_id: String,
+    pub size_bytes: u64,
+    pub format: String,
+    pub bootable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiDiscoveredNic {
+    pub interface_name: String,
+    pub model: String,
+    pub mac_address: String,
+    pub source_network: String,
+    pub vlan_id: u32,
+    pub detected_ips: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiDiscoveredVm {
+    pub source_vm_id: String,
+    pub name: String,
+    pub node_name: String,
+    pub power_state: String,
+    pub vcpu: u32,
+    pub memory_mib: u64,
+    pub guest_os: String,
+    pub firmware: String,
+    pub disks: Vec<ApiDiscoveredDisk>,
+    pub nics: Vec<ApiDiscoveredNic>,
+}
+
+impl From<DiscoveredProxmoxVm> for ApiDiscoveredVm {
+    fn from(vm: DiscoveredProxmoxVm) -> Self {
+        let guest_os = match vm.config.ostype.as_deref().map(str::to_ascii_lowercase) {
+            Some(os) if os.starts_with("win") => "windows".to_string(),
+            Some(os) if !os.is_empty() => "linux".to_string(),
+            _ => String::new(),
+        };
+        let firmware = vm.config.bios.unwrap_or_else(|| "seabios".to_string());
+        let disks = vm
+            .config
+            .disks
+            .into_iter()
+            .enumerate()
+            .map(|(idx, d)| ApiDiscoveredDisk {
+                disk_id: d.interface,
+                storage: d.storage,
+                volume_id: d.volume_id,
+                size_bytes: d.size_bytes,
+                format: d.format.unwrap_or_else(|| "raw".to_string()),
+                bootable: idx == 0,
+            })
+            .collect();
+        let nics = vm
+            .config
+            .nics
+            .into_iter()
+            .map(|n| ApiDiscoveredNic {
+                interface_name: n.interface,
+                model: n.model,
+                mac_address: n.mac_address,
+                source_network: n.bridge,
+                vlan_id: n.vlan_id.unwrap_or(0),
+                detected_ips: Vec::new(),
+            })
+            .collect();
+        Self {
+            source_vm_id: vm.vm_id.to_string(),
+            name: vm.name,
+            node_name: vm.node,
+            power_state: vm.status,
+            vcpu: vm.config.cores,
+            memory_mib: vm.config.memory_mib,
+            guest_os,
+            firmware,
+            disks,
+            nics,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct DiscoverResponse {
-    pub vms: Vec<DiscoveredProxmoxVm>,
+    pub vms: Vec<ApiDiscoveredVm>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,6 +537,8 @@ pub fn build_router_with_config(store: CheckpointStore, config: ServerConfig) ->
         store: Arc::new(RwLock::new(store)),
         config: Arc::new(config),
         live_progress: Arc::new(RwLock::new(HashMap::new())),
+        job_locks: Arc::new(RwLock::new(HashMap::new())),
+        cancelled_jobs: Arc::new(RwLock::new(HashSet::new())),
     };
 
     let api = Router::new()
@@ -346,33 +635,34 @@ async fn discover_vms(
     State(state): State<AppState>,
     Json(req): Json<DiscoverRequest>,
 ) -> Response {
-    let token_id = req
-        .token_id
-        .or_else(|| std::env::var("PVE_API_TOKEN_ID").ok())
-        .unwrap_or_default();
-    let token_secret = req
-        .token_secret
-        .or_else(|| std::env::var("PVE_API_TOKEN_SECRET").ok())
-        .unwrap_or_default();
-    if token_id.trim().is_empty() || token_secret.trim().is_empty() {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "proxmox token_id and token_secret are required",
-        );
+    if let Some(p) = req.provider {
+        if p != SourceProvider::Proxmox {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "source VM discovery currently supports proxmox only",
+            );
+        }
     }
+    let endpoint = match resolve_proxmox_endpoint(
+        Some(req.endpoint_url.as_str()),
+        req.node_name.as_deref(),
+        req.token_id.as_deref(),
+        req.token_secret.as_deref(),
+        req.ca_pem.as_deref(),
+        req.tls_fingerprint_sha256.as_deref(),
+        req.allow_private_lan,
+    ) {
+        Ok(ep) => ep,
+        Err((status, msg)) => return json_error(status, msg),
+    };
 
-    let client = ProxmoxApiClient::new(ProxmoxEndpoint {
-        endpoint_url: req.endpoint_url,
-        node_name: req.node_name,
-        token_id,
-        token_secret: SecretToken::new(token_secret),
-        ca_pem: req.ca_pem,
-        tls_fingerprint_sha256: req.tls_fingerprint_sha256,
-        allow_private_lan: req.allow_private_lan,
-    });
+    let client = ProxmoxApiClient::new(endpoint);
 
     match client.discover_vms(&state.config.ssrf_policy).await {
-        Ok(vms) => (StatusCode::OK, Json(DiscoverResponse { vms })).into_response(),
+        Ok(vms) => {
+            let api_vms: Vec<ApiDiscoveredVm> = vms.into_iter().map(Into::into).collect();
+            (StatusCode::OK, Json(DiscoverResponse { vms: api_vms })).into_response()
+        }
         Err(providers::ProviderError::SsrfBlocked(msg)) => json_error(StatusCode::FORBIDDEN, msg),
         Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
     }
@@ -384,6 +674,12 @@ async fn create_migration(
 ) -> Response {
     if req.name.trim().is_empty() || req.tenant_id.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "name and tenant_id are required");
+    }
+    if req.provider != SourceProvider::Proxmox && req.provider != SourceProvider::Nbd {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "warm-migrator server supports proxmox and nbd providers only",
+        );
     }
 
     let id = req.id.unwrap_or_else(|| {
@@ -398,18 +694,48 @@ async fn create_migration(
         return json_error(StatusCode::BAD_REQUEST, msg);
     }
 
+    let sanitized_endpoint = match non_empty_trimmed(req.source_endpoint.as_deref()) {
+        Some(raw) => match sanitize_endpoint_url(&raw) {
+            Ok(ep) => Some(ep),
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+        },
+        None => None,
+    };
+    let source_node = non_empty_trimmed(req.source_node.as_deref());
+    let source_vm_id = non_empty_trimmed(req.source_vm_id.as_deref());
+
+    if req.provider == SourceProvider::Proxmox {
+        if sanitized_endpoint.is_none() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "source_endpoint is required for proxmox migrations",
+            );
+        }
+        if source_node.is_none() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "source_node is required for proxmox migrations",
+            );
+        }
+        let valid_vmid = source_vm_id
+            .as_deref()
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|v| v > 0);
+        if !valid_vmid {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "numeric source_vm_id is required for proxmox migrations",
+            );
+        }
+    }
+
     let mut disks = req.disks;
     if disks.is_empty() && !req.nbd_pull_uris.is_empty() {
         for (idx, uri) in req.nbd_pull_uris.iter().enumerate() {
             disks.push(DiskMigrationSpec {
                 disk_id: format!("disk-{idx}"),
                 source_uri: uri.clone(),
-                target_uri: state
-                    .config
-                    .scratch_dir
-                    .join(format!("{id}-disk-{idx}.raw"))
-                    .to_string_lossy()
-                    .into_owned(),
+                target_uri: String::new(),
                 size_bytes: 0,
                 expected_sha256: None,
                 transferred_bytes: 0,
@@ -420,9 +746,45 @@ async fn create_migration(
                 target_datavolume: None,
             });
         }
+    } else if !disks.is_empty() && !req.nbd_pull_uris.is_empty() {
+        if req.nbd_pull_uris.len() != disks.len() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "nbd_pull_uris length must match disks length",
+            );
+        }
+        for (disk, uri) in disks.iter_mut().zip(req.nbd_pull_uris.iter()) {
+            let trimmed_uri = uri.trim();
+            if disk.source_uri.trim().is_empty() {
+                disk.source_uri = trimmed_uri.to_string();
+            } else if disk.source_uri.trim() != trimmed_uri {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "disk source_uri conflicts with nbd_pull_uris",
+                );
+            }
+        }
+    }
+
+    if disks.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "at least one disk source is required");
+    }
+    if disks.len() > 1 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "multi-disk migration is not yet supported",
+        );
     }
 
     for (idx, disk) in disks.iter_mut().enumerate() {
+        let validated = match validate_disk_source_uri(
+            &disk.source_uri,
+            state.config.allow_local_file_sources,
+        ) {
+            Ok(uri) => uri,
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+        };
+        disk.source_uri = validated;
         disk.target_uri = state
             .config
             .scratch_dir
@@ -431,30 +793,10 @@ async fn create_migration(
             .into_owned();
     }
 
-    let should_stream = disks.iter().any(|d| {
-        d.source_uri.starts_with("nbd://")
-            || d.source_uri.starts_with("nbds://")
-            || (state.config.allow_local_file_sources
-                && std::path::Path::new(&d.source_uri).is_file())
-    });
-
-    if !state.config.allow_local_file_sources
-        && disks.iter().any(|d| {
-            !d.source_uri.is_empty()
-                && !d.source_uri.starts_with("nbd://")
-                && !d.source_uri.starts_with("nbds://")
-        })
-    {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "non-nbd source_uri requires allow_local_file_sources",
-        );
-    }
-
     let mut job = MigrationJob::new(id.clone(), req.name, req.tenant_id, req.provider, disks);
-    job.source_endpoint = req.source_endpoint;
-    job.source_node = req.source_node;
-    job.source_vm_id = req.source_vm_id;
+    job.source_endpoint = sanitized_endpoint;
+    job.source_node = source_node;
+    job.source_vm_id = source_vm_id;
     job.vcpu = req.vcpu;
     job.memory_mib = req.memory_mib;
     job.target_storage_pool = req.target_storage_pool;
@@ -466,24 +808,22 @@ async fn create_migration(
         }
     }
 
-    if should_stream {
-        let mut counters = Vec::with_capacity(job.disks.len());
-        let streamers: Vec<ChunkedStreamer> = job
-            .disks
-            .iter()
-            .map(|_| {
-                let s = ChunkedStreamer::new(StreamConfig::default()).unwrap();
-                counters.push(s.live_progress());
-                s
-            })
-            .collect();
-        state.live_progress.write().await.insert(id.clone(), counters);
-        let state_bg = state.clone();
-        let allow_lan = req.allow_private_lan;
-        tokio::spawn(async move {
-            run_initial_sync_job(state_bg, id, streamers, allow_lan).await;
-        });
-    }
+    let mut counters = Vec::with_capacity(job.disks.len());
+    let streamers: Vec<ChunkedStreamer> = job
+        .disks
+        .iter()
+        .map(|_| {
+            let s = ChunkedStreamer::new(StreamConfig::default()).unwrap();
+            counters.push(s.live_progress());
+            s
+        })
+        .collect();
+    state.live_progress.write().await.insert(id.clone(), counters);
+    let state_bg = state.clone();
+    let allow_lan = req.allow_private_lan;
+    tokio::spawn(async move {
+        run_initial_sync_job(state_bg, id, streamers, allow_lan).await;
+    });
 
     (StatusCode::CREATED, Json(job)).into_response()
 }
@@ -495,21 +835,31 @@ async fn run_initial_sync_job(
     allow_private_lan: bool,
 ) {
     let mut job = {
-        let store = state.store.read().await;
-        match store.load(&job_id) {
+        let _guard = state.lock_job(&job_id).await;
+        if state.cancelled_jobs.read().await.contains(&job_id) {
+            return;
+        }
+        let store = state.store.write().await;
+        let mut loaded = match store.load(&job_id) {
             Ok(j) => j,
             Err(_) => return,
+        };
+        if loaded.transition_to(MigrationState::BaseCopy).is_err() {
+            return;
         }
+        if store.save(&loaded).is_err() {
+            return;
+        }
+        loaded
     };
-    if job.transition_to(MigrationState::BaseCopy).is_err() {
-        return;
-    }
-    if state.store.write().await.save(&job).is_err() {
-        return;
-    }
 
     let disk_count = job.disks.len();
     for idx in 0..disk_count {
+        if state.cancelled_jobs.read().await.contains(&job_id) {
+            let _guard = state.lock_job(&job_id).await;
+            cleanup_scratch_files(&state.config.scratch_dir, &job);
+            return;
+        }
         let src_uri = job.disks[idx].source_uri.clone();
         let target_path = if job.disks[idx].target_uri.trim().is_empty() {
             state
@@ -540,15 +890,38 @@ async fn run_initial_sync_job(
                 d.sha256_checksum = Some(stats.sha256_hex);
             }
             Err(err) => {
-                let _ = job.fail_pre_cutover(err);
-                let _ = state.store.write().await.save(&job);
+                let _guard = state.lock_job(&job_id).await;
+                if state.cancelled_jobs.read().await.contains(&job_id) {
+                    cleanup_scratch_files(&state.config.scratch_dir, &job);
+                    return;
+                }
+                let store = state.store.write().await;
+                if let Ok(mut current) = store.load(&job_id) {
+                    if current.state != MigrationState::RolledBack {
+                        let _ = current.fail_pre_cutover(err);
+                        let _ = store.save(&current);
+                    }
+                }
                 return;
             }
         }
     }
 
+    let _guard = state.lock_job(&job_id).await;
+    if state.cancelled_jobs.read().await.contains(&job_id) {
+        cleanup_scratch_files(&state.config.scratch_dir, &job);
+        return;
+    }
+    let store = state.store.write().await;
+    let Ok(current) = store.load(&job_id) else {
+        return;
+    };
+    if current.state == MigrationState::RolledBack || current.state != MigrationState::BaseCopy {
+        cleanup_scratch_files(&state.config.scratch_dir, &current);
+        return;
+    }
     if job.transition_to(MigrationState::DeltaSync).is_ok() {
-        let _ = state.store.write().await.save(&job);
+        let _ = store.save(&job);
     }
 }
 
@@ -560,66 +933,95 @@ async fn sync_single_disk(
     allow_private_lan: bool,
     allow_local_file_sources: bool,
 ) -> Result<(u64, nbd_streamer::StreamStats), String> {
-    if src_uri.starts_with("nbd://") || src_uri.starts_with("nbds://") {
-        let cfg = NbdEndpointConfig::from_uri(src_uri).map_err(|e| e.to_string())?;
-        let (host, port) = match &cfg.transport {
-            NbdTransport::Tcp { host, port } => (host.as_str(), *port),
-            NbdTransport::Unix { .. } => {
-                return Err("unix NBD not supported in TCP sync path".to_string())
-            }
-        };
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|e| format!("nbd dns lookup failed: {e}"))?
-            .collect();
-        if addrs.is_empty() {
-            return Err("nbd host resolved to zero addresses".to_string());
-        }
-        for addr in &addrs {
-            validate_ip(addr.ip(), policy, allow_private_lan).map_err(|e| e.to_string())?;
-        }
-        let src = Arc::new(
-            TcpNbdBlockSource::connect(&cfg, &addrs)
-                .await
-                .map_err(|e| e.to_string())?,
-        );
-        let size = nbd_streamer::BlockSource::size_bytes(src.as_ref())
-            .await
-            .map_err(|e| e.to_string())?;
-        let dst = Arc::new(
-            FileBlockBackend::open_read_write(target_path, true, Some(size))
-                .await
-                .map_err(|e| e.to_string())?,
-        );
-        let stats = streamer
-            .stream_full(Arc::clone(&src), dst)
-            .await
-            .map_err(|e| e.to_string())?;
-        let _ = src.disconnect().await;
-        return Ok((size, stats));
-    }
+    let validated = validate_disk_source_uri(src_uri, allow_local_file_sources)?;
+    let seq = SYNC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("disk.raw");
+    let tmp_path = target_path.with_file_name(format!(
+        "{file_name}.sync.tmp.{}.{}",
+        std::process::id(),
+        seq
+    ));
 
-    if !allow_local_file_sources {
-        return Err("local file sources are disabled".to_string());
+    let res = async {
+        let (size, stats) = if validated.starts_with("nbd://") {
+            let cfg = NbdEndpointConfig::from_uri(&validated).map_err(|e| e.to_string())?;
+            let (host, port) = match &cfg.transport {
+                NbdTransport::Tcp { host, port } => (host.as_str(), *port),
+                NbdTransport::Unix { .. } => {
+                    return Err("unix NBD not supported in TCP sync path".to_string())
+                }
+            };
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|e| format!("nbd dns lookup failed: {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err("nbd host resolved to zero addresses".to_string());
+            }
+            for addr in &addrs {
+                validate_ip(addr.ip(), policy, allow_private_lan).map_err(|e| e.to_string())?;
+            }
+            let src = Arc::new(
+                TcpNbdBlockSource::connect(&cfg, &addrs)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+            let size = nbd_streamer::BlockSource::size_bytes(src.as_ref())
+                .await
+                .map_err(|e| e.to_string())?;
+            let dst = Arc::new(
+                FileBlockBackend::open_fresh_write(&tmp_path, Some(size))
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+            let stats = streamer
+                .stream_full(Arc::clone(&src), Arc::clone(&dst))
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = src.disconnect().await;
+            verify_target_sha256(dst.as_ref(), &stats.sha256_hex, DEFAULT_CHUNK_SIZE)
+                .await
+                .map_err(|e| e.to_string())?;
+            drop(dst);
+            (size, stats)
+        } else {
+            let src = Arc::new(
+                FileBlockBackend::open_read_only(&validated)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+            let size = nbd_streamer::BlockSource::size_bytes(src.as_ref())
+                .await
+                .map_err(|e| e.to_string())?;
+            let dst = Arc::new(
+                FileBlockBackend::open_fresh_write(&tmp_path, Some(size))
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+            let stats = streamer
+                .stream_full(src, Arc::clone(&dst))
+                .await
+                .map_err(|e| e.to_string())?;
+            verify_target_sha256(dst.as_ref(), &stats.sha256_hex, DEFAULT_CHUNK_SIZE)
+                .await
+                .map_err(|e| e.to_string())?;
+            drop(dst);
+            (size, stats)
+        };
+        tokio::fs::rename(&tmp_path, target_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((size, stats))
     }
-    let src = Arc::new(
-        FileBlockBackend::open_read_only(src_uri)
-            .await
-            .map_err(|e| e.to_string())?,
-    );
-    let size = nbd_streamer::BlockSource::size_bytes(src.as_ref())
-        .await
-        .map_err(|e| e.to_string())?;
-    let dst = Arc::new(
-        FileBlockBackend::open_read_write(target_path, true, Some(size))
-            .await
-            .map_err(|e| e.to_string())?,
-    );
-    let stats = streamer
-        .stream_full(src, dst)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok((size, stats))
+    .await;
+
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+    }
+    res
 }
 
 async fn apply_live_progress(state: &AppState, job: &mut MigrationJob) {
@@ -671,6 +1073,10 @@ async fn cutover_migration(
     Path(id): Path<String>,
     Json(req): Json<CutoverRequest>,
 ) -> Response {
+    let _guard = match state.try_lock_job(&id).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let mut job = {
         let store = state.store.read().await;
         match store.load(&id) {
@@ -686,6 +1092,64 @@ async fn cutover_migration(
         );
     }
 
+    let mut validated_pull_uris = Vec::with_capacity(req.nbd_pull_uris.len());
+    if !req.nbd_pull_uris.is_empty() {
+        if req.nbd_pull_uris.len() != job.disks.len() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "nbd_pull_uris length must match disks length",
+            );
+        }
+        for raw_uri in &req.nbd_pull_uris {
+            match validate_disk_source_uri(raw_uri, state.config.allow_local_file_sources) {
+                Ok(uri) => validated_pull_uris.push(uri),
+                Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+            }
+        }
+    }
+
+    let pve_target = if job.provider == SourceProvider::Proxmox {
+        let Some(node) = non_empty_trimmed(req.node_name.as_deref())
+            .or_else(|| non_empty_trimmed(job.source_node.as_deref()))
+        else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "source_node is required before proxmox cutover",
+            );
+        };
+        let Some(vm_id) = req
+            .vm_id
+            .filter(|v| *v > 0)
+            .or_else(|| {
+                job.source_vm_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|v| *v > 0)
+            })
+        else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "numeric source_vm_id is required before proxmox cutover",
+            );
+        };
+        let ep_in = req.endpoint_url.as_deref().or(job.source_endpoint.as_deref());
+        let pve_ep = match resolve_proxmox_endpoint(
+            ep_in,
+            Some(node.as_str()),
+            req.token_id.as_deref(),
+            req.token_secret.as_deref(),
+            req.ca_pem.as_deref(),
+            req.tls_fingerprint_sha256.as_deref(),
+            req.allow_private_lan,
+        ) {
+            Ok(ep) => ep,
+            Err((status, msg)) => return json_error(status, msg),
+        };
+        Some((ProxmoxApiClient::new(pve_ep), node, vm_id))
+    } else {
+        None
+    };
+
     if let Err(err) = job.transition_to(MigrationState::CutoverQuiesce) {
         return map_error(err);
     }
@@ -693,47 +1157,21 @@ async fn cutover_migration(
         return map_error(err);
     }
 
-    if let (Some(endpoint_url), Some(node), Some(vm_id)) = (
-        req.endpoint_url.as_deref(),
-        req.node_name.as_deref().or(job.source_node.as_deref()),
-        req.vm_id
-            .or_else(|| job.source_vm_id.as_deref().and_then(|s| s.parse::<u32>().ok())),
-    ) {
-        let token_id = req
-            .token_id
-            .clone()
-            .or_else(|| std::env::var("PVE_API_TOKEN_ID").ok())
-            .unwrap_or_default();
-        let token_secret = req
-            .token_secret
-            .clone()
-            .or_else(|| std::env::var("PVE_API_TOKEN_SECRET").ok())
-            .unwrap_or_default();
-        if !token_id.trim().is_empty() && !token_secret.trim().is_empty() {
-            let pve = ProxmoxApiClient::new(ProxmoxEndpoint {
-                endpoint_url: endpoint_url.to_string(),
-                node_name: Some(node.to_string()),
-                token_id,
-                token_secret: SecretToken::new(token_secret),
-                ca_pem: req.ca_pem.clone(),
-                tls_fingerprint_sha256: req.tls_fingerprint_sha256.clone(),
-                allow_private_lan: req.allow_private_lan,
-            });
-            let timeout = Duration::from_secs(req.shutdown_timeout_secs.unwrap_or(120));
-            if let Err(err) = pve
-                .shutdown_vm_and_wait(&state.config.ssrf_policy, node, vm_id, timeout)
-                .await
-            {
-                let _ = job.fail_pre_cutover(err.to_string());
-                let _ = state.store.write().await.save(&job);
-                return json_error(StatusCode::BAD_GATEWAY, err.to_string());
-            }
+    if let Some((pve, node, vm_id)) = pve_target {
+        let timeout = Duration::from_secs(req.shutdown_timeout_secs.unwrap_or(120));
+        if let Err(err) = pve
+            .shutdown_vm_and_wait(&state.config.ssrf_policy, &node, vm_id, timeout)
+            .await
+        {
+            let _ = job.fail_pre_cutover(err.to_string());
+            let _ = state.store.write().await.save(&job);
+            return json_error(StatusCode::BAD_GATEWAY, err.to_string());
         }
     }
 
-    if !req.nbd_pull_uris.is_empty() {
+    if !validated_pull_uris.is_empty() {
         let streamer = ChunkedStreamer::new(StreamConfig::default()).unwrap();
-        for (idx, uri) in req.nbd_pull_uris.iter().enumerate() {
+        for (idx, uri) in validated_pull_uris.iter().enumerate() {
             if let Some(disk) = job.disks.get_mut(idx) {
                 let target_path = PathBuf::from(&disk.target_uri);
                 match sync_single_disk(
@@ -787,9 +1225,24 @@ async fn cutover_migration(
                     let _ = state.store.write().await.save(&job);
                     return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
                 }
-            }
-            if let Ok(hex_sha) = sha256_file(&disk_path) {
-                disk.sha256_checksum = Some(hex_sha);
+                if let Ok(hex_sha) = sha256_file(&disk_path) {
+                    disk.sha256_checksum = Some(hex_sha);
+                }
+            } else if let Some(expected) = disk.sha256_checksum.as_deref() {
+                match sha256_file(&disk_path) {
+                    Ok(actual) if actual.eq_ignore_ascii_case(expected) => {}
+                    Ok(_) => {
+                        let msg = "target disk checksum mismatch before upload".to_string();
+                        let _ = job.fail_pre_cutover(msg.clone());
+                        let _ = state.store.write().await.save(&job);
+                        return json_error(StatusCode::INTERNAL_SERVER_ERROR, msg);
+                    }
+                    Err(err) => {
+                        let _ = job.fail_pre_cutover(err.to_string());
+                        let _ = state.store.write().await.save(&job);
+                        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+                    }
+                }
             }
         }
     }
@@ -832,6 +1285,10 @@ async fn mark_booted(
     Path(id): Path<String>,
     Json(req): Json<MarkBootedRequest>,
 ) -> Response {
+    let _guard = match state.try_lock_job(&id).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let mut job = {
         let store = state.store.read().await;
         match store.load(&id) {
@@ -872,6 +1329,10 @@ async fn rollback_migration(
     Path(id): Path<String>,
     body: Option<Json<RollbackRequest>>,
 ) -> Response {
+    let _guard = match state.try_lock_job(&id).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let mut job = {
         let store = state.store.read().await;
         match store.load(&id) {
@@ -884,39 +1345,52 @@ async fn rollback_migration(
         return map_error(MigratorError::RollbackUnsafe);
     }
 
-    cleanup_scratch_files(&state.config.scratch_dir, &job);
-
-    if let Some(Json(req)) = body {
-        if let (Some(endpoint_url), Some(node), Some(vm_id)) = (
-            req.endpoint_url.as_deref(),
-            req.node_name.as_deref().or(job.source_node.as_deref()),
-            req.vm_id
-                .or_else(|| job.source_vm_id.as_deref().and_then(|s| s.parse::<u32>().ok())),
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    if job.provider == SourceProvider::Proxmox && job.has_visited(MigrationState::CutoverQuiesce) {
+        let Some(node) = non_empty_trimmed(req.node_name.as_deref())
+            .or_else(|| non_empty_trimmed(job.source_node.as_deref()))
+        else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "source_node is required to restart quiesced proxmox vm on rollback",
+            );
+        };
+        let Some(vm_id) = req
+            .vm_id
+            .filter(|v| *v > 0)
+            .or_else(|| {
+                job.source_vm_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|v| *v > 0)
+            })
+        else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "numeric source_vm_id is required to restart quiesced proxmox vm on rollback",
+            );
+        };
+        let ep_in = req.endpoint_url.as_deref().or(job.source_endpoint.as_deref());
+        let pve_ep = match resolve_proxmox_endpoint(
+            ep_in,
+            Some(node.as_str()),
+            req.token_id.as_deref(),
+            req.token_secret.as_deref(),
+            req.ca_pem.as_deref(),
+            req.tls_fingerprint_sha256.as_deref(),
+            req.allow_private_lan,
         ) {
-            let token_id = req
-                .token_id
-                .or_else(|| std::env::var("PVE_API_TOKEN_ID").ok())
-                .unwrap_or_default();
-            let token_secret = req
-                .token_secret
-                .or_else(|| std::env::var("PVE_API_TOKEN_SECRET").ok())
-                .unwrap_or_default();
-            if !token_id.trim().is_empty() && !token_secret.trim().is_empty() {
-                let pve = ProxmoxApiClient::new(ProxmoxEndpoint {
-                    endpoint_url: endpoint_url.to_string(),
-                    node_name: Some(node.to_string()),
-                    token_id,
-                    token_secret: SecretToken::new(token_secret),
-                    ca_pem: req.ca_pem,
-                    tls_fingerprint_sha256: req.tls_fingerprint_sha256,
-                    allow_private_lan: req.allow_private_lan,
-                });
-                if let Err(err) = pve.start_vm(&state.config.ssrf_policy, node, vm_id).await {
-                    return json_error(StatusCode::BAD_GATEWAY, err.to_string());
-                }
-            }
+            Ok(ep) => ep,
+            Err((status, msg)) => return json_error(status, msg),
+        };
+        let pve = ProxmoxApiClient::new(pve_ep);
+        if let Err(err) = pve.start_vm(&state.config.ssrf_policy, &node, vm_id).await {
+            return json_error(StatusCode::BAD_GATEWAY, err.to_string());
         }
     }
+
+    state.cancelled_jobs.write().await.insert(id.clone());
+    cleanup_scratch_files(&state.config.scratch_dir, &job);
 
     if let Err(err) = job.rollback() {
         return map_error(err);

@@ -72,6 +72,32 @@ impl FileBlockBackend {
         })
     }
 
+    pub async fn open_fresh_write(
+        path: impl AsRef<Path>,
+        preallocate_bytes: Option<u64>,
+    ) -> Result<Self, StreamError> {
+        let path_buf = path.as_ref().to_path_buf();
+        if let Some(parent) = path_buf.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path_buf)
+            .await?;
+        if let Some(len) = preallocate_bytes {
+            file.set_len(len).await?;
+        }
+        Ok(Self {
+            path: path_buf,
+            file: Arc::new(Mutex::new(file)),
+        })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -235,6 +261,15 @@ impl NbdEndpointConfig {
             Some((auth, exp)) => (auth, exp.to_string()),
             None => (rest, String::new()),
         };
+        if authority.contains('@')
+            || rest.contains('?')
+            || rest.contains('#')
+            || uri.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(StreamError::InvalidUri(
+                "credentials, query, fragment, or whitespace in nbd uri are forbidden".to_string(),
+            ));
+        }
         let (host, port) = match authority.rsplit_once(':') {
             Some((h, p)) if !h.is_empty() => {
                 let parsed = p
