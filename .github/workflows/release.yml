@@ -52,7 +52,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build Docker image (CI)
-        if: !(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         uses: docker/build-push-action@v6
         with:
           context: .
