@@ -268,6 +268,7 @@ pub enum NbdCommand {
     Disconnect = 2,
     Flush = 3,
     Trim = 4,
+    WriteZeroes = 6,
 }
 
 impl TryFrom<u16> for NbdCommand {
@@ -280,6 +281,7 @@ impl TryFrom<u16> for NbdCommand {
             2 => Ok(Self::Disconnect),
             3 => Ok(Self::Flush),
             4 => Ok(Self::Trim),
+            6 => Ok(Self::WriteZeroes),
             other => Err(StreamError::InvalidFrame(format!("unknown command {other}"))),
         }
     }

@@ -7,8 +7,22 @@ license.workspace = true
 [dependencies]
 migrator-core = { path = "../migrator-core" }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+webpki-roots = { workspace = true }
+url = { workspace = true }
+subtle = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+rcgen = { workspace = true }
+tokio-rustls = { workspace = true }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }

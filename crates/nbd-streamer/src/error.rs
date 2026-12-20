@@ -20,6 +20,15 @@ pub enum StreamError {
     #[error("checksum mismatch: expected {expected}, actual {actual}")]
     ChecksumMismatch { expected: String, actual: String },
 
+    #[error("nbd protocol error: {0}")]
+    Protocol(String),
+
+    #[error("tls configuration error: {0}")]
+    Tls(String),
+
+    #[error("cdi upload error: {0}")]
+    Upload(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
