@@ -18,3 +18,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 clap = { workspace = true }
 axum = { workspace = true }
+subtle = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+url = { workspace = true }

@@ -29,6 +29,8 @@ pub struct ProxmoxVmConfig {
     pub cores: u32,
     pub memory_mib: u64,
     pub ostype: Option<String>,
+    #[serde(default)]
+    pub bios: Option<String>,
     pub nics: Vec<ProxmoxNic>,
     pub disks: Vec<ProxmoxDisk>,
 }
@@ -50,6 +52,10 @@ pub fn parse_proxmox_vm_config(api_json: &str) -> Result<ProxmoxVmConfig, Provid
         .map(ToString::to_string);
     let ostype = sorted
         .get(&"ostype".to_string())
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let bios = sorted
+        .get(&"bios".to_string())
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
     let cores = sorted
@@ -82,6 +88,7 @@ pub fn parse_proxmox_vm_config(api_json: &str) -> Result<ProxmoxVmConfig, Provid
         cores,
         memory_mib,
         ostype,
+        bios,
         nics,
         disks,
     })

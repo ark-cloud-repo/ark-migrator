@@ -40,6 +40,10 @@ fn sample_job(id: &str) -> MigrationJob {
                 length: 65536,
                 dirty: true,
             }],
+            scanned_bytes: 0,
+            zero_chunks_skipped: 0,
+            sha256_checksum: None,
+            target_datavolume: None,
         }],
     )
 }

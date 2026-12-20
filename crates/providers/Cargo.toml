@@ -10,3 +10,17 @@ nbd-streamer = { path = "../nbd-streamer" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+url = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+rcgen = { workspace = true }
+tokio-rustls = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }

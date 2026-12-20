@@ -68,8 +68,37 @@ async fn http_api_endpoints_work_end_to_end() {
     let health: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(health["status"], "ok");
 
-    let create_req = r#"{"id":"mig-100","name":"vm-100","tenant_id":"t1","provider":"vmware","disks":[]}"#;
-    let (code, body) = send_http(addr, "POST", "/api/v1/migrations", Some(create_req)).await;
+    let bad_provider = serde_json::json!({
+        "id": "mig-vmw",
+        "name": "vm-vmw",
+        "tenant_id": "t1",
+        "provider": "vmware",
+        "disks": [{"disk_id": "d0", "source_uri": format!("{}://192.168.100.11:10809/d0", "nbd")}]
+    })
+    .to_string();
+    let (code, _) = send_http(addr, "POST", "/api/v1/migrations", Some(&bad_provider)).await;
+    assert_eq!(code, 400);
+
+    let empty_disks = serde_json::json!({
+        "id": "mig-empty",
+        "name": "vm-empty",
+        "tenant_id": "t1",
+        "provider": "nbd",
+        "disks": []
+    })
+    .to_string();
+    let (code, _) = send_http(addr, "POST", "/api/v1/migrations", Some(&empty_disks)).await;
+    assert_eq!(code, 400);
+
+    let create_req = serde_json::json!({
+        "id": "mig-100",
+        "name": "vm-100",
+        "tenant_id": "t1",
+        "provider": "nbd",
+        "disks": [{"disk_id": "disk-0", "source_uri": format!("{}://192.0.2.10:10809/disk0", "nbd")}]
+    })
+    .to_string();
+    let (code, body) = send_http(addr, "POST", "/api/v1/migrations", Some(&create_req)).await;
     assert_eq!(code, 201);
     let created: MigrationJob = serde_json::from_str(&body).unwrap();
     assert_eq!(created.id, "mig-100");
@@ -83,7 +112,7 @@ async fn http_api_endpoints_work_end_to_end() {
     let (code, body) = send_http(addr, "GET", "/api/v1/migrations/mig-100", None).await;
     assert_eq!(code, 200);
     let fetched: MigrationJob = serde_json::from_str(&body).unwrap();
-    assert_eq!(fetched.provider, SourceProvider::Vmware);
+    assert_eq!(fetched.provider, SourceProvider::Nbd);
 
     let (code, body) = send_http(addr, "POST", "/api/v1/migrations/mig-100/rollback", None).await;
     assert_eq!(code, 200);

@@ -37,6 +37,9 @@ pub enum InjectorError {
         source_vlan: Option<u32>,
         target_vlan: Option<u32>,
     },
+
+    #[error("virt-v2v execution failed: {0}")]
+    ExecutionFailed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +146,49 @@ pub fn build_command_args(plan: &VirtV2VPlan) -> Result<VirtV2VCommand, Injector
     }
 
     Ok(VirtV2VCommand { program, args, env })
+}
+
+pub fn build_runtime_env(plan: &VirtV2VPlan, has_kvm: bool) -> Vec<(String, String)> {
+    let mut env = vec![("LIBGUESTFS_BACKEND".to_string(), "direct".to_string())];
+    if !has_kvm {
+        env.push((
+            "LIBGUESTFS_BACKEND_SETTINGS".to_string(),
+            "force_tcg".to_string(),
+        ));
+    }
+    if plan.guest_os == GuestOsFamily::Windows {
+        if let Some(iso) = plan.virtio_win_iso.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+            env.push(("VIRTIO_WIN".to_string(), iso.to_string_lossy().into_owned()));
+        }
+    }
+    env
+}
+
+pub async fn execute_plan(plan: &VirtV2VPlan) -> Result<(), InjectorError> {
+    let cmd = build_command_args(plan)?;
+    let has_kvm = std::path::Path::new("/dev/kvm").exists();
+    let mut proc_cmd = tokio::process::Command::new(&cmd.program);
+    proc_cmd.args(&cmd.args);
+    for (k, v) in cmd.env {
+        proc_cmd.env(k, v);
+    }
+    for (k, v) in build_runtime_env(plan, has_kvm) {
+        proc_cmd.env(k, v);
+    }
+    let output = proc_cmd
+        .output()
+        .await
+        .map_err(|e| InjectorError::ExecutionFailed(e.to_string()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(InjectorError::ExecutionFailed(format!(
+            "{} exited {}: {}",
+            cmd.program,
+            output.status,
+            stderr.trim()
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

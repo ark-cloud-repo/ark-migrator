@@ -84,6 +84,16 @@ enum Commands {
         listen: SocketAddr,
         #[arg(long, default_value = "./checkpoints")]
         checkpoint_dir: PathBuf,
+        #[arg(long, default_value = "/var/lib/ark-migrator/scratch")]
+        scratch_dir: PathBuf,
+        #[arg(long, env = "ARK_ALLOW_PRIVATE_LAN", default_value_t = false)]
+        allow_private_lan: bool,
+        #[arg(long, env = "ARK_ALLOWED_CIDRS")]
+        allowed_cidrs: Option<String>,
+        #[arg(long, env = "ARK_CDI_UPLOAD_ALLOWED_HOSTS")]
+        cdi_upload_allowed_hosts: Option<String>,
+        #[arg(long, default_value_t = false)]
+        allow_unauthenticated: bool,
     },
 }
 
@@ -299,13 +309,64 @@ async fn run() -> Result<(), String> {
         Commands::Serve {
             listen,
             checkpoint_dir,
+            scratch_dir,
+            allow_private_lan,
+            allowed_cidrs,
+            cdi_upload_allowed_hosts,
+            allow_unauthenticated,
         } => {
-            migrator_cli_serve(listen, checkpoint_dir).await?;
+            let cidrs = parse_cidrs_csv(allowed_cidrs.as_deref())?;
+            let node_ips = parse_ips_csv(std::env::var("ARK_CLUSTER_NODE_IPS").ok().as_deref())?;
+            let cdi_hosts = cdi_upload_allowed_hosts
+                .as_deref()
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(migrator_cli::server::default_cdi_upload_allowed_hosts);
+            let cfg = migrator_cli::server::ServerConfig {
+                auth_token: std::env::var("MIGRATOR_AUTH_TOKEN").ok(),
+                allow_unauthenticated,
+                scratch_dir,
+                ssrf_policy: providers::ssrf::SsrfPolicy {
+                    server_allow_private_lan: allow_private_lan,
+                    allowed_cidrs: cidrs,
+                    cluster_node_ips: node_ips,
+                },
+                cdi_upload_allowed_hosts: cdi_hosts,
+                allow_local_file_sources: false,
+            };
+            migrator_cli::server::serve_with_config(listen, checkpoint_dir, cfg).await?;
         }
     }
     Ok(())
 }
 
-async fn migrator_cli_serve(listen: SocketAddr, checkpoint_dir: PathBuf) -> Result<(), String> {
-    migrator_cli::server::serve(listen, checkpoint_dir).await
+fn parse_cidrs_csv(raw: Option<&str>) -> Result<Vec<providers::ssrf::IpCidr>, String> {
+    let mut out = Vec::new();
+    let Some(csv) = raw else {
+        return Ok(out);
+    };
+    for part in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(part.parse().map_err(|e: providers::ProviderError| e.to_string())?);
+    }
+    Ok(out)
+}
+
+fn parse_ips_csv(raw: Option<&str>) -> Result<Vec<std::net::IpAddr>, String> {
+    let mut out = Vec::new();
+    let Some(csv) = raw else {
+        return Ok(out);
+    };
+    for part in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(
+            part.parse()
+                .map_err(|_| format!("invalid ip in ARK_CLUSTER_NODE_IPS: {part}"))?,
+        );
+    }
+    Ok(out)
 }
