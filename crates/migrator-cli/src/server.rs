@@ -22,7 +22,8 @@ use nbd_streamer::{
 use providers::proxmox_client::{
     DiscoveredProxmoxVm, ProxmoxApiClient, ProxmoxEndpoint, SecretToken,
 };
-use providers::ssrf::{resolve_and_pin_url, validate_ip, SsrfPolicy};
+use providers::ssrf::{validate_ip, SsrfPolicy};
+use url::Url;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -31,12 +32,71 @@ use virt_v2v_injector::{execute_plan, GuestOsFamily, VirtV2VPlan};
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub auth_token: Option<String>,
     pub allow_unauthenticated: bool,
     pub scratch_dir: PathBuf,
     pub ssrf_policy: SsrfPolicy,
+    pub cdi_upload_allowed_hosts: Vec<String>,
+    pub allow_local_file_sources: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            auth_token: None,
+            allow_unauthenticated: false,
+            scratch_dir: PathBuf::new(),
+            ssrf_policy: SsrfPolicy::default(),
+            cdi_upload_allowed_hosts: default_cdi_upload_allowed_hosts(),
+            allow_local_file_sources: false,
+        }
+    }
+}
+
+pub fn default_cdi_upload_allowed_hosts() -> Vec<String> {
+    vec![
+        "cdi-uploadproxy.cdi.svc".to_string(),
+        "cdi-uploadproxy.cdi.svc.cluster.local".to_string(),
+    ]
+}
+
+pub fn validate_cdi_upload_url(raw_url: &str, allowed_hosts: &[String]) -> Result<Url, String> {
+    let parsed = Url::parse(raw_url.trim())
+        .map_err(|_| format!("invalid cdi upload url {raw_url}"))?;
+    if parsed.scheme() != "https" {
+        return Err("cdi upload url must use https scheme".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("embedded credentials in cdi upload url are forbidden".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .ok_or_else(|| "cdi upload url missing host".to_string())?;
+    let allowed = allowed_hosts
+        .iter()
+        .any(|item| item.trim().eq_ignore_ascii_case(&host));
+    if !allowed {
+        return Err(format!("cdi upload host {host} is not in allowed hosts"));
+    }
+    if !parsed.path().starts_with("/v1beta1/upload") {
+        return Err("cdi upload url path must start with /v1beta1/upload".to_string());
+    }
+    Ok(parsed)
+}
+
+fn validate_safe_job_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.starts_with('.')
+    {
+        return Err(format!("invalid job id {id}"));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -178,6 +238,7 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
 pub fn build_router(store: CheckpointStore) -> Router {
     let cfg = ServerConfig {
         allow_unauthenticated: true,
+        allow_local_file_sources: true,
         scratch_dir: store.dir().join("scratch"),
         ..ServerConfig::default()
     };
@@ -212,6 +273,7 @@ pub async fn serve(listen: SocketAddr, checkpoint_dir: PathBuf) -> Result<(), St
         auth_token: std::env::var("MIGRATOR_AUTH_TOKEN").ok(),
         scratch_dir: checkpoint_dir.join("scratch"),
         ssrf_policy: SsrfPolicy::default(),
+        ..ServerConfig::default()
     };
     serve_with_config(listen, checkpoint_dir, cfg).await
 }
@@ -332,6 +394,9 @@ async fn create_migration(
         let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
         format!("mig-{ts}-{seq}")
     });
+    if let Err(msg) = validate_safe_job_id(&id) {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
 
     let mut disks = req.disks;
     if disks.is_empty() && !req.nbd_pull_uris.is_empty() {
@@ -357,11 +422,34 @@ async fn create_migration(
         }
     }
 
+    for (idx, disk) in disks.iter_mut().enumerate() {
+        disk.target_uri = state
+            .config
+            .scratch_dir
+            .join(format!("{id}-disk-{idx}.raw"))
+            .to_string_lossy()
+            .into_owned();
+    }
+
     let should_stream = disks.iter().any(|d| {
         d.source_uri.starts_with("nbd://")
             || d.source_uri.starts_with("nbds://")
-            || std::path::Path::new(&d.source_uri).is_file()
+            || (state.config.allow_local_file_sources
+                && std::path::Path::new(&d.source_uri).is_file())
     });
+
+    if !state.config.allow_local_file_sources
+        && disks.iter().any(|d| {
+            !d.source_uri.is_empty()
+                && !d.source_uri.starts_with("nbd://")
+                && !d.source_uri.starts_with("nbds://")
+        })
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "non-nbd source_uri requires allow_local_file_sources",
+        );
+    }
 
     let mut job = MigrationJob::new(id.clone(), req.name, req.tenant_id, req.provider, disks);
     job.source_endpoint = req.source_endpoint;
@@ -438,6 +526,7 @@ async fn run_initial_sync_job(
             streamer,
             &state.config.ssrf_policy,
             allow_private_lan,
+            state.config.allow_local_file_sources,
         )
         .await;
         match sync_res {
@@ -469,6 +558,7 @@ async fn sync_single_disk(
     streamer: &ChunkedStreamer,
     policy: &SsrfPolicy,
     allow_private_lan: bool,
+    allow_local_file_sources: bool,
 ) -> Result<(u64, nbd_streamer::StreamStats), String> {
     if src_uri.starts_with("nbd://") || src_uri.starts_with("nbds://") {
         let cfg = NbdEndpointConfig::from_uri(src_uri).map_err(|e| e.to_string())?;
@@ -509,6 +599,9 @@ async fn sync_single_disk(
         return Ok((size, stats));
     }
 
+    if !allow_local_file_sources {
+        return Err("local file sources are disabled".to_string());
+    }
     let src = Arc::new(
         FileBlockBackend::open_read_only(src_uri)
             .await
@@ -649,6 +742,7 @@ async fn cutover_migration(
                     &streamer,
                     &state.config.ssrf_policy,
                     req.allow_private_lan,
+                    state.config.allow_local_file_sources,
                 )
                 .await
                 {
@@ -705,12 +799,11 @@ async fn cutover_migration(
         req.cdi_upload_token.as_deref().filter(|s| !s.trim().is_empty()),
     ) {
         if let Err(err) =
-            resolve_and_pin_url(upload_url, &state.config.ssrf_policy, req.allow_private_lan, false)
-                .await
+            validate_cdi_upload_url(upload_url, &state.config.cdi_upload_allowed_hosts)
         {
-            let _ = job.fail_pre_cutover(err.to_string());
+            let _ = job.fail_pre_cutover(err.clone());
             let _ = state.store.write().await.save(&job);
-            return json_error(StatusCode::FORBIDDEN, err.to_string());
+            return json_error(StatusCode::FORBIDDEN, err);
         }
         if let Some(first_disk) = job.disks.first() {
             let disk_path = PathBuf::from(&first_disk.target_uri);

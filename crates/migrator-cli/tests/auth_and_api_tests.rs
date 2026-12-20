@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use migrator_cli::server::{build_router_with_config, serve_with_config, ServerConfig};
+use migrator_cli::server::{
+    build_router_with_config, default_cdi_upload_allowed_hosts, serve_with_config,
+    validate_cdi_upload_url, ServerConfig,
+};
 use migrator_core::{sha256_bytes, CheckpointStore, MigrationJob, MigrationState};
 use providers::ssrf::SsrfPolicy;
 use serde_json::{json, Value};
@@ -66,6 +69,7 @@ async fn serve_fails_closed_without_auth_token() {
         allow_unauthenticated: false,
         scratch_dir: dir.join("scratch"),
         ssrf_policy: SsrfPolicy::default(),
+        ..ServerConfig::default()
     };
     let err = serve_with_config("127.0.0.1:0".parse().unwrap(), dir.join("ckpts"), cfg)
         .await
@@ -92,6 +96,8 @@ async fn bearer_auth_and_full_local_sync_cutover_mark_booted_flow() {
         allow_unauthenticated: false,
         scratch_dir: scratch_dir.clone(),
         ssrf_policy: SsrfPolicy::default(),
+        allow_local_file_sources: true,
+        ..ServerConfig::default()
     };
     let router = build_router_with_config(store, cfg);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -222,6 +228,89 @@ async fn bearer_auth_and_full_local_sync_cutover_mark_booted_flow() {
     assert_eq!(code, 403);
     let parsed: Value = serde_json::from_str(&err_body).unwrap();
     assert!(parsed["error"].as_str().unwrap().contains("blocked"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cdi_upload_allowlist_and_scratch_path_confinement() {
+    let hosts = default_cdi_upload_allowed_hosts();
+    assert!(validate_cdi_upload_url("https://cdi-uploadproxy.cdi.svc:443/v1beta1/upload", &hosts).is_ok());
+    assert!(validate_cdi_upload_url("https://cdi-uploadproxy.cdi.svc.cluster.local/v1beta1/upload", &hosts).is_ok());
+    assert!(validate_cdi_upload_url("http://cdi-uploadproxy.cdi.svc/v1beta1/upload", &hosts).is_err());
+    assert!(validate_cdi_upload_url("https://evil.example.com/v1beta1/upload", &hosts).is_err());
+    assert!(validate_cdi_upload_url("https://cdi-uploadproxy.cdi.svc/other", &hosts).is_err());
+    assert!(validate_cdi_upload_url("https://u:p@cdi-uploadproxy.cdi.svc/v1beta1/upload", &hosts).is_err());
+
+    let dir = temp_dir("confine");
+    let scratch_dir = dir.join("scratch");
+    fs::create_dir_all(&scratch_dir).unwrap();
+    let store = CheckpointStore::new(dir.join("ckpts")).unwrap();
+    let cfg = ServerConfig {
+        auth_token: Some("tok-confine".to_string()),
+        allow_unauthenticated: false,
+        scratch_dir: scratch_dir.clone(),
+        allow_local_file_sources: false,
+        ..ServerConfig::default()
+    };
+    let router = build_router_with_config(store, cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let bad_file = json!({
+        "id": "mig-local",
+        "name": "local-vm",
+        "tenant_id": "prod",
+        "provider": "proxmox",
+        "disks": [{
+            "disk_id": "disk-0",
+            "source_uri": "/etc/hosts",
+            "target_uri": "/tmp/escape.raw",
+            "size_bytes": 100,
+            "expected_sha256": null,
+            "transferred_bytes": 0,
+            "extents": []
+        }]
+    })
+    .to_string();
+    let (code, _) = send_http_auth(addr, "POST", "/api/v1/migrations", Some("tok-confine"), Some(&bad_file)).await;
+    assert_eq!(code, 400);
+
+    let bad_id = json!({
+        "id": "../escape",
+        "name": "vm",
+        "tenant_id": "prod",
+        "provider": "proxmox",
+        "disks": []
+    })
+    .to_string();
+    let (code, _) = send_http_auth(addr, "POST", "/api/v1/migrations", Some("tok-confine"), Some(&bad_id)).await;
+    assert_eq!(code, 400);
+
+    let escape_target = json!({
+        "id": "mig-confined",
+        "name": "vm",
+        "tenant_id": "prod",
+        "provider": "proxmox",
+        "disks": [{
+            "disk_id": "disk-0",
+            "source_uri": "",
+            "target_uri": "/tmp/outside-scratch.raw",
+            "size_bytes": 0,
+            "expected_sha256": null,
+            "transferred_bytes": 0,
+            "extents": []
+        }]
+    })
+    .to_string();
+    let (code, body) = send_http_auth(addr, "POST", "/api/v1/migrations", Some("tok-confine"), Some(&escape_target)).await;
+    assert_eq!(code, 201);
+    let created: MigrationJob = serde_json::from_str(&body).unwrap();
+    let expected_target = scratch_dir.join("mig-confined-disk-0.raw").to_string_lossy().into_owned();
+    assert_eq!(created.disks[0].target_uri, expected_target);
 
     let _ = fs::remove_dir_all(&dir);
 }

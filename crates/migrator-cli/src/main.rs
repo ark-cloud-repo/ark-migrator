@@ -90,6 +90,8 @@ enum Commands {
         allow_private_lan: bool,
         #[arg(long, env = "ARK_ALLOWED_CIDRS")]
         allowed_cidrs: Option<String>,
+        #[arg(long, env = "ARK_CDI_UPLOAD_ALLOWED_HOSTS")]
+        cdi_upload_allowed_hosts: Option<String>,
         #[arg(long, default_value_t = false)]
         allow_unauthenticated: bool,
     },
@@ -310,10 +312,22 @@ async fn run() -> Result<(), String> {
             scratch_dir,
             allow_private_lan,
             allowed_cidrs,
+            cdi_upload_allowed_hosts,
             allow_unauthenticated,
         } => {
             let cidrs = parse_cidrs_csv(allowed_cidrs.as_deref())?;
             let node_ips = parse_ips_csv(std::env::var("ARK_CLUSTER_NODE_IPS").ok().as_deref())?;
+            let cdi_hosts = cdi_upload_allowed_hosts
+                .as_deref()
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(migrator_cli::server::default_cdi_upload_allowed_hosts);
             let cfg = migrator_cli::server::ServerConfig {
                 auth_token: std::env::var("MIGRATOR_AUTH_TOKEN").ok(),
                 allow_unauthenticated,
@@ -323,6 +337,8 @@ async fn run() -> Result<(), String> {
                     allowed_cidrs: cidrs,
                     cluster_node_ips: node_ips,
                 },
+                cdi_upload_allowed_hosts: cdi_hosts,
+                allow_local_file_sources: false,
             };
             migrator_cli::server::serve_with_config(listen, checkpoint_dir, cfg).await?;
         }

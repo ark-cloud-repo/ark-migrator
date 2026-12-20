@@ -28,7 +28,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2"
 webpki-roots = "0.26"
 url = "2"
-rand = "0.8"
 subtle = "2"
 zeroize = { version = "1", features = ["derive"] }
 rcgen = "0.13"
